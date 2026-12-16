@@ -5,12 +5,15 @@
 （``ensure_absent=true``）并执行，NodeMan 持续确保该策略生成的子配置不存在。NodeMan 不提供
 删除策略的接口，策略在采集项删除后保留为反相。
 
+范围有两种给法：按主机 ID 声明（拨测节点），或直接给节点管理原生范围（拓扑、模板、动态分组等，
+采集配置），后者由节点管理在每次执行时按 CMDB 展开，监控不再跟随拓扑变化。
+
 本模块不保存状态，策略 ID、最近一次 workflow_id、下发主机由调用方各自落库。
 只有 V3 实现，调用方自行判断是否走部署策略。
 """
 
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, cast
@@ -28,6 +31,11 @@ _OPERATION_FAILED_STATES = {"failed", "timeout", "terminated"}
 # 部署策略父任务状态：只表示派发，不汇总子任务
 _PARENT_FAILED_STATES = {"failed", "partial_failed"}
 _LOG_ERROR_LEVELS = {"error", "warn", "warning", "fatal"}
+# 重试模式：ALL 整个操作重跑（与 V2 订阅重试一致），PARTIAL 从失败步骤续跑
+_RETRY_MODE_ALL = "ALL"
+# 子配置模板策略生成的插件任务流类型：正向下发与删除（反相、移出范围），各含进程非运行态的 NoReload 变体
+APPLY_WORKFLOW_TYPES = frozenset({"apply_plugin_subconfig", "apply_plugin_subconfig_no_reload"})
+REMOVE_WORKFLOW_TYPES = frozenset({"remove_plugin_subconfig", "remove_plugin_subconfig_no_reload"})
 
 
 class SubConfigPolicyError(Exception):
@@ -60,7 +68,9 @@ class SubConfigDeclaration:
         plugin_name: 承载子配置的插件，如 ``bkmonitorbeat``。
         template_name: 插件包中声明的子配置模板名，如 ``bkmonitorbeat_http.conf``。
         context: 渲染模板的 custom context，与 V2 订阅步骤的 context 一致。
-        bk_host_ids: 下发主机。
+        bk_host_ids: 下发主机；给出 ``scopes`` 时不使用。
+        scopes: 节点管理原生范围（``[{"type": ..., "scope": {...}}]``）；为 None 时按 ``bk_host_ids`` 构造，
+            空列表表示不下发到任何目标（节点管理会删除本策略已下发的子配置）。
     """
 
     name: str
@@ -68,7 +78,8 @@ class SubConfigDeclaration:
     plugin_name: str
     template_name: str
     context: dict[str, Any]
-    bk_host_ids: list[int]
+    bk_host_ids: list[int] = field(default_factory=list)
+    scopes: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +112,100 @@ class ExecutionState:
     state: DeployState
     hosts: list[HostDeployState] = field(default_factory=list)
     message: str = ""
+
+
+class TargetStatus(StrEnum):
+    """策略范围内目标相对期望状态的结论（deploy_policy/preview）。"""
+
+    SATISFIED = "satisfied"
+    """已达到期望状态，不需要变更。没有插件进程记录的目标节点管理不下发，也算在这里。"""
+    UNSATISFIED = "unsatisfied"
+    """需要变更，下一次执行策略时下发。"""
+    UNMANAGED = "unmanaged"
+    """被其他策略接管，本策略不下发。"""
+
+
+@dataclass(frozen=True)
+class PolicyTarget:
+    """策略当前范围内的一个目标。
+
+    Attributes:
+        bk_host_id: 主机 ID，服务实例目标为其所在主机。
+        status: 相对期望状态的结论，未知取值按原样保留。
+        service_instance_id: 服务实例 ID；主机目标为 0。
+        bk_module_id: 服务实例所属模块；主机目标为 0。
+    """
+
+    bk_host_id: int
+    status: str
+    service_instance_id: int = 0
+    bk_module_id: int = 0
+
+
+@dataclass(frozen=True)
+class OperationRef:
+    """插件任务流中的一个操作。
+
+    Attributes:
+        operation_id: 操作 ID，重试、终止时使用。
+        state: 收敛状态。
+        oper_inst_id: 最近一次操作实例 ID，用于查询日志。
+        action_name: 最近执行到的步骤名。
+    """
+
+    operation_id: str
+    state: DeployState
+    oper_inst_id: str = ""
+    action_name: str = ""
+
+
+@dataclass(frozen=True)
+class HostOperation:
+    """主机在本策略最近一次插件任务流中的操作。
+
+    同一主机上有多个服务实例目标时，节点管理按目标各建一个操作，但操作只带主机 ID，无法对应到具体服务实例：
+    保留每个操作各自的状态，主机的状态取最差，重试、终止按操作各自的状态挑选。
+
+    Attributes:
+        bk_host_id: 主机 ID。
+        workflow_id: 插件任务流 ID，重试、终止时使用。
+        workflow_type: 插件任务流类型，区分下发（apply）与删除（remove）。
+        operate_time: 插件任务流创建时间（节点管理时间，毫秒），用于判断属于哪一轮声明。
+        operations: 该主机在任务流中的操作。
+    """
+
+    bk_host_id: int
+    workflow_id: str
+    workflow_type: str
+    operate_time: int
+    operations: tuple[OperationRef, ...]
+
+    @property
+    def worst(self) -> OperationRef:
+        """状态最差的操作，展示日志时使用。"""
+        return max(self.operations, key=lambda item: _STATE_PRIORITY[item.state])
+
+    @property
+    def state(self) -> DeployState:
+        """主机的收敛状态：任一操作失败即为失败。"""
+        return self.worst.state
+
+    def operation_ids(self, state: DeployState) -> list[str]:
+        """指定状态的操作 ID，重试只取失败的、终止只取执行中的，不影响同主机上其他服务实例的操作。"""
+        return [item.operation_id for item in self.operations if item.state is state and item.operation_id]
+
+
+@dataclass(frozen=True)
+class DispatchInfo:
+    """一次执行的父任务。
+
+    Attributes:
+        state: 派发状态；仍在派发、记录尚未可见或状态无法识别时为 DISPATCHING。
+        operate_time: 父任务创建时间（节点管理时间，毫秒）；记录不可见时为 0。
+    """
+
+    state: DeployState
+    operate_time: int = 0
 
 
 def _unique_host_ids(values: Iterable[Any]) -> list[int]:
@@ -156,12 +261,15 @@ class SubConfigPolicies:
             策略 ID。
 
         Raises:
-            SubConfigPolicyError: 没有主机、主机在节点管理中不存在、同名策略不唯一或接口未返回 ID。
+            SubConfigPolicyError: 按主机声明时没有主机或主机在节点管理中不存在、同名策略不唯一或接口未返回 ID。
         """
-        host_ids = _unique_host_ids(declaration.bk_host_ids)
-        if not host_ids:
-            raise SubConfigPolicyError("no target hosts")
-        scopes = self._build_scopes(bk_tenant_id, host_ids)
+        if declaration.scopes is not None:
+            scopes = json.loads(json.dumps(declaration.scopes, default=str))
+        else:
+            host_ids = _unique_host_ids(declaration.bk_host_ids)
+            if not host_ids:
+                raise SubConfigPolicyError("no target hosts")
+            scopes = self._build_scopes(bk_tenant_id, host_ids)
         specs = self._build_specs(declaration)
 
         if not deploy_policy_id:
@@ -347,16 +455,10 @@ class SubConfigPolicies:
         """
         target_host_ids = set(_unique_host_ids(bk_host_ids))
         host_ids = target_host_ids | set(_unique_host_ids(removed_host_ids))
-        data = self.request(
-            "list_deploy_policy_workflows",
-            bk_tenant_id,
-            {"page": {"offset": 0, "limit": 1}, "exact_include_conditions": {"workflow_id": [workflow_id]}},
-        )
-        items = _dicts(_dict(data).get("items"))
-        if not items:
+        parent = self._parent_workflow(bk_tenant_id, workflow_id)
+        if parent is None:
             # 刚执行时记录可能尚未可见，不据此推断完成
             return ExecutionState(DeployState.DISPATCHING)
-        parent = items[0]
         parent_status = str(parent.get("status") or "")
         if parent_status in _PARENT_FAILED_STATES:
             return ExecutionState(DeployState.FAILED, message=f"deploy policy dispatch {parent_status}")
@@ -419,6 +521,27 @@ class SubConfigPolicies:
             return ExecutionState(DeployState.RUNNING, hosts)
         return ExecutionState(DeployState.SUCCESS, hosts)
 
+    def dispatch(self, bk_tenant_id: str, workflow_id: str) -> DispatchInfo:
+        """一次执行的父任务：派发状态（只表示派发，不汇总子任务）与创建时间。"""
+        parent = self._parent_workflow(bk_tenant_id, workflow_id) or {}
+        status = str(parent.get("status") or "")
+        operate_time = int(parent.get("operate_time") or 0)
+        if status in _PARENT_FAILED_STATES:
+            return DispatchInfo(DeployState.FAILED, operate_time)
+        if status == "success":
+            return DispatchInfo(DeployState.SUCCESS, operate_time)
+        return DispatchInfo(DeployState.DISPATCHING, operate_time)
+
+    def _parent_workflow(self, bk_tenant_id: str, workflow_id: str) -> dict[str, Any] | None:
+        """按 execute 返回的 workflow_id 查询父任务记录；查不到时为 None。"""
+        data = self.request(
+            "list_deploy_policy_workflows",
+            bk_tenant_id,
+            {"page": {"offset": 0, "limit": 1}, "exact_include_conditions": {"workflow_id": [workflow_id]}},
+        )
+        items = _dicts(_dict(data).get("items"))
+        return items[0] if items else None
+
     def hosts_without_plugin(self, bk_tenant_id: str, plugin_name: str, bk_host_ids: Iterable[Any]) -> list[int]:
         """没有指定插件进程记录的主机。
 
@@ -466,6 +589,164 @@ class SubConfigPolicies:
             str(log.get("text_zh") or log.get("text_en") or "")
             for log in extra
             if str(log.get("level") or "").lower() in _LOG_ERROR_LEVELS
+        )
+        return [line for line in lines if line]
+
+    # ------------------------------------------------------------------ 目标与操作
+    def preview(self, bk_tenant_id: str, deploy_policy_id: int) -> list[PolicyTarget]:
+        """策略当前范围内的全部目标，与节点管理执行时的范围计算一致（只读，不触发执行）。
+
+        节点管理按策略当时的 CMDB 数据实时计算，只支持已启用的策略。
+        """
+        data = self.request("preview_deploy_policy", bk_tenant_id, {"deploy_policy_id": deploy_policy_id})
+        targets: dict[tuple[int, int], PolicyTarget] = {}
+        for item in _dicts(_dict(data).get("items")):
+            for result in _dicts(item.get("results")):
+                target = _dict(result.get("target"))
+                host_id = int(_dict(target.get("host")).get("bk_host_id") or 0)
+                service_instance = _dict(target.get("service_instance"))
+                service_instance_id = int(service_instance.get("id") or 0)
+                if not host_id:
+                    continue
+                targets.setdefault(
+                    (host_id, service_instance_id),
+                    PolicyTarget(
+                        bk_host_id=host_id,
+                        status=str(result.get("status") or ""),
+                        service_instance_id=service_instance_id,
+                        bk_module_id=int(service_instance.get("bk_module_id") or 0),
+                    ),
+                )
+        return [targets[key] for key in sorted(targets)]
+
+    def latest_host_operations(
+        self,
+        bk_tenant_id: str,
+        deploy_policy_id: int,
+        bk_host_ids: Iterable[Any],
+        *,
+        since: int = 0,
+        workflow_types: Collection[str] | None = None,
+    ) -> dict[int, HostOperation]:
+        """主机在本策略执行（包括节点管理定时执行）中最近一次的操作。
+
+        只在需要变更的主机上生成操作，没有返回的主机表示在筛选范围内本策略没有在上面执行过。
+
+        Args:
+            bk_tenant_id: 租户 ID。
+            deploy_policy_id: 策略 ID。
+            bk_host_ids: 主机。
+            since: 只看在此时间（节点管理时间，毫秒）及之后创建的插件任务流，用于排除旧声明的操作。
+            workflow_types: 只看这些类型的插件任务流（下发或删除），为 None 时不限。
+        """
+        host_ids = _unique_host_ids(bk_host_ids)
+        latest: dict[int, tuple[int, str, str]] = {}
+        for batch in _chunks(host_ids):
+            batch_hosts = set(batch)
+            offset = 0
+            while True:
+                data = self.request(
+                    "list_plugin_workflows",
+                    bk_tenant_id,
+                    {
+                        "page": {"offset": offset, "limit": PAGE_SIZE},
+                        "exact_include_conditions": {"deploy_policy_id": [deploy_policy_id], "bk_host_id": batch},
+                    },
+                )
+                items = _dicts(_dict(data).get("items"))
+                for item in items:
+                    workflow_type = str(item.get("type") or "")
+                    operate_time = int(item.get("operate_time") or 0)
+                    if operate_time < since or (workflow_types is not None and workflow_type not in workflow_types):
+                        continue
+                    workflow_id = str(item.get("workflow_id") or "")
+                    for value in _values(item.get("bk_host_id")):
+                        host_id = int(value or 0)
+                        if host_id in batch_hosts and (host_id not in latest or operate_time > latest[host_id][0]):
+                            latest[host_id] = (operate_time, workflow_id, workflow_type)
+                offset += len(items)
+                if not items or offset >= int(_dict(data).get("total") or 0):
+                    break
+
+        workflow_hosts: dict[str, list[int]] = {}
+        for host_id, (_, workflow_id, _) in latest.items():
+            workflow_hosts.setdefault(workflow_id, []).append(host_id)
+
+        result: dict[int, HostOperation] = {}
+        for workflow_id, hosts in workflow_hosts.items():
+            host_operations: dict[int, list[OperationRef]] = {}
+            for operation in self._plugin_operations(bk_tenant_id, workflow_id, sorted(hosts)):
+                host_id = int(_dict(operation.get("plugin_deployment_info")).get("bk_host_id") or 0)
+                if host_id not in hosts:
+                    continue
+                brief = _dict(operation.get("latest_oper_inst_brief_data"))
+                instance_ids = [str(value) for value in _values(operation.get("instance_ids")) if value]
+                host_operations.setdefault(host_id, []).append(
+                    OperationRef(
+                        operation_id=str(operation.get("operation_id") or ""),
+                        state=self._operation_state(str(_dict(brief.get("life_cycle")).get("state") or "")),
+                        oper_inst_id=instance_ids[-1] if instance_ids else "",
+                        action_name=str(_dict(brief.get("latest_action_inst_brief_data")).get("name") or ""),
+                    )
+                )
+            for host_id, operations in host_operations.items():
+                operate_time, _, workflow_type = latest[host_id]
+                result[host_id] = HostOperation(
+                    bk_host_id=host_id,
+                    workflow_id=workflow_id,
+                    workflow_type=workflow_type,
+                    operate_time=operate_time,
+                    operations=tuple(operations),
+                )
+        return result
+
+    def retry_operations(self, bk_tenant_id: str, workflow_id: str, operation_ids: Iterable[str]) -> None:
+        """整体重跑插件任务流中的指定操作（不从失败步骤续跑），沿用该轮下发的配置。"""
+        ids = sorted({str(value) for value in operation_ids if value})
+        if not ids:
+            return
+        self.request(
+            "retry_plugin_workflow_operations",
+            bk_tenant_id,
+            {"workflow_id": workflow_id, "retry_mod": _RETRY_MODE_ALL, "operation_ids": ids},
+        )
+
+    def terminate_operations(self, bk_tenant_id: str, workflow_id: str, operation_ids: Iterable[str]) -> None:
+        """终止插件任务流中的指定操作。"""
+        ids = sorted({str(value) for value in operation_ids if value})
+        if not ids:
+            return
+        self.request(
+            "terminate_plugin_workflow_operations",
+            bk_tenant_id,
+            {"workflow_id": workflow_id, "operation_ids": ids},
+        )
+
+    def operation_logs(self, bk_tenant_id: str, oper_inst_id: str) -> list[str]:
+        """操作实例的完整日志：按步骤开始时间排列，每个步骤前加步骤名，未开始的步骤排在最后。"""
+        if not oper_inst_id:
+            return []
+        data = _dict(
+            self.request("get_plugin_workflow_operation_instance_log", bk_tenant_id, {"oper_inst_id": oper_inst_id})
+        )
+        actions = [_dict(action) for action in _dict(data.get("oper_inst_logs")).values()]
+
+        def started_at(action: dict[str, Any]) -> tuple[bool, int]:
+            start_time = int(_dict(action.get("life_cycle")).get("start_time") or 0)
+            return start_time == 0, start_time
+
+        lines: list[str] = []
+        for action in sorted(actions, key=started_at):
+            name = str(action.get("display_name_zh") or action.get("display_name_en") or "")
+            state = str(_dict(action.get("life_cycle")).get("state") or "")
+            lines.append(f"{'=' * 20}{name}({state}){'=' * 20}")
+            lines.extend(
+                str(log.get("text_zh") or log.get("text_en") or "")
+                for log in _dicts(_dict(action.get("message")).get("logs"))
+            )
+        lines.extend(
+            str(log.get("text_zh") or log.get("text_en") or "")
+            for log in _dicts(_dict(data.get("extra_execution_logs")).get("logs"))
         )
         return [line for line in lines if line]
 

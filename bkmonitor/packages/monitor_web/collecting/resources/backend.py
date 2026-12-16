@@ -44,6 +44,7 @@ from monitor_web.collecting.constant import (
     TaskStatus,
 )
 from monitor_web.collecting.deploy import fetch_collection_statistics, get_collect_installer
+from monitor_web.collecting.deploy.node_man_v3 import check_deploy_policy_targets
 from monitor_web.collecting.params import stored_detail, update_password_inplace
 from monitor_web.collecting.resources import tencent_cloud
 from monitor_web.collecting.tencent_cloud import qcloud_plugin_display_name
@@ -1064,8 +1065,12 @@ class SaveCollectConfigResource(Resource):
                 )
             config, result = tencent_cloud.save_configmap(data, collect_config, get_plugin)
             return self.after_save(config, config.plugin, result)
+        # 本次请求是否新建采集配置：下发失败时只回滚本次新建的结果表
+        is_create = collect_config is None
         if collect_config is not None:
             prepare_edit_params(collect_config, data["params"])
+            # 节点管理 V3 的下发前检查放在插件、结果表变更之前，检查不通过时不改动已有采集
+            check_deploy_policy_targets(collect_config, data)
 
         try:
             collector_plugin = self.get_collector_plugin(data)
@@ -1101,8 +1106,8 @@ class SaveCollectConfigResource(Resource):
         except Exception as err:
             logger.error(err)
 
-            # 如果是新建采集配置，需要尝试回滚结果表
-            if collect_config.last_operation == OperationType.CREATE:
+            # 只回滚本次新建的结果表；编辑失败时采集配置可能仍是“新增”状态，不能删除已在使用的结果表
+            if is_create:
                 self.roll_back_result_table(collector_plugin)
             raise err
 

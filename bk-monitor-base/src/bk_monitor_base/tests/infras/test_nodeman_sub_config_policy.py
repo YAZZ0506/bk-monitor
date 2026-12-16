@@ -461,3 +461,249 @@ def test_failure_logs_prefers_error_level_of_failed_actions():
 
     assert lines == ["[渲染配置] 模板渲染失败", "[推送配置] push timeout", "重试次数已用完"]
     assert SubConfigPolicies(Mock()).failure_logs(TENANT, "") == []
+
+
+# ---------------------------------------------------------------------- 原生范围、目标与操作
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [
+        # 拓扑范围原样下发，不按主机查询节点管理业务
+        [
+            {
+                "type": "topo",
+                "scope": {"granularity": "host", "bk_biz_id": 2, "paths": [{"topo_obj_id": "set", "topo_inst_id": 5}]},
+            }
+        ],
+        # 空范围表示不下发到任何目标，仍允许声明
+        [],
+    ],
+)
+def test_save_uses_native_scopes_without_host_lookup(scopes: list[dict[str, Any]]):
+    """给出原生范围时直接作为策略范围，不要求主机，也不查询节点管理主机表。"""
+    nodeman = FakeNodeMan(
+        {"list_deploy_policies": {"total": 0, "items": []}, "create_deploy_policy": {"deploy_policy_id": 9}}
+    )
+
+    policy_id = SubConfigPolicies(nodeman).save(TENANT, declaration(bk_host_ids=[], scopes=scopes), None)
+
+    assert policy_id == 9
+    assert nodeman.params("create_deploy_policy")[0]["scopes"] == scopes
+    assert not nodeman.params("list_hosts")
+
+
+def test_preview_flattens_targets_and_keeps_service_instances():
+    """preview 的结果展开为目标列表：同一主机上的服务实例各为一个目标，缺少主机的项忽略，按主机排序去重。"""
+    nodeman = FakeNodeMan(
+        {
+            "preview_deploy_policy": {
+                "items": [
+                    {
+                        "spec": {},
+                        "results": [
+                            {"target": {"host": {"bk_host_id": 2}}, "status": "unsatisfied"},
+                            {
+                                "target": {"host": {"bk_host_id": 1}, "service_instance": {"id": 7, "bk_module_id": 3}},
+                                "status": "satisfied",
+                            },
+                            {
+                                "target": {"host": {"bk_host_id": 1}, "service_instance": {"id": 8, "bk_module_id": 3}},
+                                "status": "unmanaged",
+                            },
+                            {"target": {"host": {"bk_host_id": 2}}, "status": "satisfied"},
+                            {"target": {}, "status": "satisfied"},
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+
+    targets = SubConfigPolicies(nodeman).preview(TENANT, 66)
+
+    assert nodeman.params("preview_deploy_policy") == [{"deploy_policy_id": 66}]
+    assert [(t.bk_host_id, t.service_instance_id, t.bk_module_id, t.status) for t in targets] == [
+        (1, 7, 3, "satisfied"),
+        (1, 8, 3, "unmanaged"),
+        # 重复目标保留首次出现的结论
+        (2, 0, 0, "unsatisfied"),
+    ]
+
+
+def workflow_operation(
+    host_id: int, operation_id: str, state: str, instance: str = "", action: str = ""
+) -> dict[str, Any]:
+    """插件任务流操作列表中的一项。"""
+    return {
+        "operation_id": operation_id,
+        "instance_ids": [instance] if instance else [],
+        "plugin_deployment_info": {"bk_host_id": host_id},
+        "latest_oper_inst_brief_data": {
+            "life_cycle": {"state": state},
+            "latest_action_inst_brief_data": {"name": action},
+        },
+    }
+
+
+def test_latest_host_operations_uses_newest_workflow_of_each_host():
+    """每台主机取本策略最近一次包含它的插件任务流（含节点管理定时执行），再查该任务流里这台主机的操作。
+
+    同一主机多个服务实例时节点管理按目标各建一个操作：保留每个操作的状态，主机状态取最差，重试只取失败的操作。
+    """
+    workflows = [
+        {"workflow_id": "old", "type": "apply_plugin_subconfig", "operate_time": 100, "bk_host_id": [1, 2]},
+        {"workflow_id": "new", "type": "apply_plugin_subconfig", "operate_time": 200, "bk_host_id": [1]},
+    ]
+    operations = {
+        "new": [
+            workflow_operation(1, "op-a", "success", "i-a", "apply"),
+            workflow_operation(1, "op-b", "failed", "i-b", "render"),
+        ],
+        "old": [workflow_operation(2, "op-c", "running", "i-c", "push"), workflow_operation(3, "op-x", "failed")],
+    }
+    nodeman = FakeNodeMan(
+        {
+            "list_plugin_workflows": {"total": 2, "items": workflows},
+            "list_plugin_workflow_operations": lambda params: {
+                "total": len(operations[params["workflow_id"]]),
+                "operations": operations[params["workflow_id"]],
+            },
+        }
+    )
+
+    result = SubConfigPolicies(nodeman).latest_host_operations(TENANT, 66, [2, 1, 1])
+
+    assert nodeman.params("list_plugin_workflows")[0]["exact_include_conditions"] == {
+        "deploy_policy_id": [66],
+        "bk_host_id": [1, 2],
+    }
+    assert (result[1].workflow_id, result[1].workflow_type, result[1].operate_time) == (
+        "new",
+        "apply_plugin_subconfig",
+        200,
+    )
+    assert result[1].state is DeployState.FAILED
+    assert (result[1].worst.oper_inst_id, result[1].worst.action_name) == ("i-b", "render")
+    # 只重试失败的操作，不重放同主机上已成功的服务实例
+    assert result[1].operation_ids(DeployState.FAILED) == ["op-b"]
+    assert result[2].workflow_id == "old"
+    assert result[2].operation_ids(DeployState.RUNNING) == ["op-c"]
+    # 未请求的主机即使出现在任务流里也不返回
+    assert set(result) == {1, 2}
+
+
+@pytest.mark.parametrize(
+    "since,workflow_types,expected",
+    [
+        # 不筛选：最新的是删除任务流
+        (0, None, "remove"),
+        # 只看下发：跳过更新的删除任务流
+        (0, {"apply_plugin_subconfig"}, "apply"),
+        # 只看某时间之后：之前的任务流属于旧声明
+        (150, {"apply_plugin_subconfig"}, None),
+    ],
+)
+def test_latest_host_operations_filters_by_time_and_direction(since, workflow_types, expected):
+    """按创建时间与任务流类型筛选，排除旧声明或方向不符的操作。"""
+    workflows = [
+        {"workflow_id": "apply", "type": "apply_plugin_subconfig", "operate_time": 100, "bk_host_id": [1]},
+        {"workflow_id": "remove", "type": "remove_plugin_subconfig", "operate_time": 200, "bk_host_id": [1]},
+    ]
+    nodeman = FakeNodeMan(
+        {
+            "list_plugin_workflows": {"total": 2, "items": workflows},
+            "list_plugin_workflow_operations": {"total": 1, "operations": [workflow_operation(1, "op", "failed")]},
+        }
+    )
+
+    result = SubConfigPolicies(nodeman).latest_host_operations(
+        TENANT, 66, [1], since=since, workflow_types=workflow_types
+    )
+
+    assert (result[1].workflow_id if 1 in result else None) == expected
+
+
+def test_latest_host_operations_without_workflows():
+    """从未在主机上下发过时没有任务流，也不查询操作。"""
+    nodeman = FakeNodeMan({"list_plugin_workflows": {"total": 0, "items": []}})
+
+    assert SubConfigPolicies(nodeman).latest_host_operations(TENANT, 66, [1]) == {}
+    assert not nodeman.params("list_plugin_workflow_operations")
+
+
+def test_retry_and_terminate_operations():
+    """重试整体重跑指定操作（ALL），终止指定操作；没有操作时不请求。"""
+    nodeman = FakeNodeMan({"retry_plugin_workflow_operations": {}, "terminate_plugin_workflow_operations": {}})
+    policies = SubConfigPolicies(nodeman)
+
+    policies.retry_operations(TENANT, "wf", ["b", "a", "", "a"])
+    policies.terminate_operations(TENANT, "wf", {"c"})
+    policies.retry_operations(TENANT, "wf", [])
+
+    assert nodeman.params("retry_plugin_workflow_operations") == [
+        {"workflow_id": "wf", "retry_mod": "ALL", "operation_ids": ["a", "b"]}
+    ]
+    assert nodeman.params("terminate_plugin_workflow_operations") == [{"workflow_id": "wf", "operation_ids": ["c"]}]
+
+
+def test_operation_logs_orders_actions_by_start_time():
+    """完整日志按步骤开始时间排列，未开始的步骤在最后，附带额外执行日志。"""
+    nodeman = FakeNodeMan(
+        {
+            "get_plugin_workflow_operation_instance_log": {
+                "oper_inst_logs": {
+                    "reload": {
+                        "display_name_zh": "重载",
+                        "life_cycle": {"state": "init", "start_time": 0},
+                        "message": {},
+                    },
+                    "push": {
+                        "display_name_zh": "下发配置",
+                        "life_cycle": {"state": "failed", "start_time": 20},
+                        "message": {"logs": [{"level": "error", "text_zh": "推送失败"}]},
+                    },
+                    "render": {
+                        "display_name_zh": "渲染配置",
+                        "life_cycle": {"state": "success", "start_time": 10},
+                        "message": {"logs": [{"level": "info", "text_zh": "渲染完成"}]},
+                    },
+                },
+                "extra_execution_logs": {"logs": [{"level": "info", "text_en": "extra"}]},
+            }
+        }
+    )
+
+    lines = SubConfigPolicies(nodeman).operation_logs(TENANT, "inst-1")
+
+    assert lines == [
+        f"{'=' * 20}渲染配置(success){'=' * 20}",
+        "渲染完成",
+        f"{'=' * 20}下发配置(failed){'=' * 20}",
+        "推送失败",
+        f"{'=' * 20}重载(init){'=' * 20}",
+        "extra",
+    ]
+    assert SubConfigPolicies(nodeman).operation_logs(TENANT, "") == []
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ({"items": [{"workflow_id": "wf", "status": "failed", "operate_time": 5}]}, (DeployState.FAILED, 5)),
+        ({"items": [{"workflow_id": "wf", "status": "partial_failed", "operate_time": 5}]}, (DeployState.FAILED, 5)),
+        ({"items": [{"workflow_id": "wf", "status": "success", "operate_time": 5}]}, (DeployState.SUCCESS, 5)),
+        ({"items": [{"workflow_id": "wf", "status": "running", "operate_time": 5}]}, (DeployState.DISPATCHING, 5)),
+        # 记录尚未可见、状态无法识别时不推断结果
+        ({"items": []}, (DeployState.DISPATCHING, 0)),
+        ({"items": [{"workflow_id": "wf", "status": "unknown"}]}, (DeployState.DISPATCHING, 0)),
+    ],
+)
+def test_dispatch(response: dict[str, Any], expected: tuple[DeployState, int]):
+    """父任务只表示派发：派发失败为失败，派发完成为成功，其余继续等待；同时给出节点管理侧的创建时间。"""
+    nodeman = FakeNodeMan({"list_deploy_policy_workflows": response})
+
+    dispatch = SubConfigPolicies(nodeman).dispatch(TENANT, "wf")
+
+    assert (dispatch.state, dispatch.operate_time) == expected
+    assert nodeman.params("list_deploy_policy_workflows")[0]["exact_include_conditions"] == {"workflow_id": ["wf"]}

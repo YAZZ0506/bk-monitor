@@ -11,28 +11,42 @@ from bk_monitor_base.infras.third_party_api.nodeman import v3 as api_v3
 
 from .contracts import HostQueries, OfficialPlugins, PluginOperation
 from .sub_config_policy import (
+    APPLY_WORKFLOW_TYPES,
+    REMOVE_WORKFLOW_TYPES,
     DeployState,
+    DispatchInfo,
     ExecutionState,
     HostDeployState,
+    HostOperation,
+    OperationRef,
+    PolicyTarget,
     SubConfigDeclaration,
     SubConfigPolicies,
     SubConfigPolicyError,
+    TargetStatus,
 )
 from .v2 import V2HostQueries, V2OfficialPlugins
 from .v3 import V3HostQueries, V3OfficialPlugins
 
 __all__ = [
+    "APPLY_WORKFLOW_TYPES",
+    "REMOVE_WORKFLOW_TYPES",
     "DeployState",
+    "DispatchInfo",
     "ExecutionState",
     "HostDeployState",
+    "HostOperation",
     "HostQueries",
     "HostQueryService",
     "OfficialPluginService",
     "OfficialPlugins",
+    "OperationRef",
     "PluginOperation",
+    "PolicyTarget",
     "SubConfigDeclaration",
     "SubConfigPolicies",
     "SubConfigPolicyError",
+    "TargetStatus",
     "get_host_queries",
     "get_official_plugins",
     "host_queries",

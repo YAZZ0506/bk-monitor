@@ -17,20 +17,26 @@ from monitor_web.plugin.constant import PluginType
 from .base import BaseInstaller, CollectionStatistics
 from .k8s import K8sInstaller
 from .node_man import NodeManInstaller
+from .node_man_v3 import NodeManV3Installer, use_deploy_policy
 from .qcloud_lifecycle import TencentCloudInstaller
 
 
-def get_collect_installer_class(collect_config: CollectConfigMeta) -> type[BaseInstaller]:
-    """统一选择生命周期和结果查询实现；本期非 K8s 采集保持 V2。"""
+def get_collect_installer_class(collect_config: CollectConfigMeta, recover_policy: bool = False) -> type[BaseInstaller]:
+    """统一选择生命周期和结果查询实现；单个 bkmonitorbeat 子配置的采集按路由走节点管理 V3 部署策略。
+
+    recover_policy 见 use_deploy_policy 的 recover，操作采集配置时开启，批量统计不开启。
+    """
     if collect_config.collect_type == PluginType.K8S:
         if is_qcloud_plugin(collect_config.plugin_id, getattr(collect_config, "bk_biz_id", None)):
             return TencentCloudInstaller
         return K8sInstaller
+    if use_deploy_policy(collect_config, recover=recover_policy):
+        return NodeManV3Installer
     return NodeManInstaller
 
 
 def get_collect_installer(collect_config: CollectConfigMeta, *args, **kwargs) -> BaseInstaller:
-    return get_collect_installer_class(collect_config)(collect_config, *args, **kwargs)
+    return get_collect_installer_class(collect_config, recover_policy=True)(collect_config, *args, **kwargs)
 
 
 def fetch_collection_statistics(config_data_list: list[CollectConfigMeta]) -> dict[int, CollectionStatistics]:

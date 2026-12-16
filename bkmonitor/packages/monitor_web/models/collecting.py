@@ -15,6 +15,7 @@ from django.conf import settings
 from django.utils.translation import gettext as _
 from django.utils.translation import gettext_lazy as _lazy
 
+from bk_monitor_base.infras.nodeman_control.binding import DeployPolicyBindingModel
 from bkmonitor.utils.db.fields import JsonField, SymmetricJsonField
 from constants.cmdb import TargetNodeType, TargetObjectType
 from constants.common import DEFAULT_TENANT_ID
@@ -452,3 +453,14 @@ class DeploymentConfigVersion(OperateRecordModelBase):
         )
 
         return diff_result
+
+
+class CollectConfigDeployPolicy(DeployPolicyBindingModel):
+    """
+    采集配置与节点管理 V3 部署策略的绑定关系
+
+    一份采集配置对应一条 bkmonitorbeat 子配置部署策略，按采集目标原生范围下发。
+    存在策略 ID 的采集配置始终走部署策略；停用和删除把策略切换为反相，记录保留。
+    """
+
+    collect_config_id = models.IntegerField("采集配置ID", unique=True)

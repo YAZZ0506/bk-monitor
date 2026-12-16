@@ -852,15 +852,14 @@ class NodeManInstaller(BaseInstaller):
 
         return instances
 
-    def status(self, diff=False) -> list[dict[str, Any]]:
+    def _instance_statuses(self) -> list[dict[str, Any]] | None:
         """
-        状态查询
-        :param diff: 是否显示差异
+        各实例的下发状态，结构见 _process_nodeman_task_result；没有下发任务时返回 None
         """
         # 获取订阅任务状态，并将结果转换为需要的数据结构
         subscription_id = self.collect_config.deployment_config.subscription_id
         if not subscription_id:
-            return []
+            return None
         try:
             result = api.node_man.batch_task_result(
                 bk_tenant_id=self.bk_tenant_id, subscription_id=subscription_id, need_detail=True
@@ -869,7 +868,16 @@ class NodeManInstaller(BaseInstaller):
             # 记录警告日志并返回空结果，避免因订阅没有关联任务导致整个接口失败
             logger.warning(f"获取订阅任务结果失败，订阅ID: {subscription_id}，错误: {e}")
             result = []
-        instance_statuses = self._process_nodeman_task_result(result)
+        return self._process_nodeman_task_result(result)
+
+    def status(self, diff=False) -> list[dict[str, Any]]:
+        """
+        状态查询
+        :param diff: 是否显示差异
+        """
+        instance_statuses = self._instance_statuses()
+        if instance_statuses is None:
+            return []
 
         # 差异比对/不比对数据结构
         current_version: DeploymentConfigVersion = self.collect_config.deployment_config

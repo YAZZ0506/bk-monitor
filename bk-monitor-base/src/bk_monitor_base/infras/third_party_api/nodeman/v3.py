@@ -166,6 +166,27 @@ class GetPluginWorkflowOperationInstanceLog(NodeManV3Client):
     apigw_path: ClassVar[str] = "api/v3/plugin/workflow/operation/instance/log/get"
 
 
+class PreviewDeployPolicy(NodeManV3Client):
+    """只读计算一条已启用策略当前范围内的目标，以及每个目标是否已达到期望状态。"""
+
+    action: ClassVar[str] = "preview_deploy_policy"
+    apigw_path: ClassVar[str] = "api/v3/deploy_policy/preview"
+
+
+class RetryPluginWorkflowOperations(NodeManV3Client):
+    """重试插件任务流中的指定操作。"""
+
+    action: ClassVar[str] = "retry_plugin_workflow_operations"
+    apigw_path: ClassVar[str] = "api/v3/plugin/workflow/operation/retry"
+
+
+class TerminatePluginWorkflowOperations(NodeManV3Client):
+    """终止插件任务流中的指定操作。"""
+
+    action: ClassVar[str] = "terminate_plugin_workflow_operations"
+    apigw_path: ClassVar[str] = "api/v3/plugin/workflow/operation/terminate"
+
+
 list_hosts = ListHosts()
 distinct_hosts = DistinctHosts()
 list_businesses = ListBusinesses()
@@ -183,3 +204,6 @@ list_deploy_policy_workflows = ListDeployPolicyWorkflows()
 list_plugin_workflows = ListPluginWorkflows()
 list_plugin_workflow_operations = ListPluginWorkflowOperations()
 get_plugin_workflow_operation_instance_log = GetPluginWorkflowOperationInstanceLog()
+preview_deploy_policy = PreviewDeployPolicy()
+retry_plugin_workflow_operations = RetryPluginWorkflowOperations()
+terminate_plugin_workflow_operations = TerminatePluginWorkflowOperations()
