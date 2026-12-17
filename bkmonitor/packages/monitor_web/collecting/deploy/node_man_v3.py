@@ -29,6 +29,7 @@ from bk_monitor_base.infras.nodeman_control import (
 )
 from bk_monitor_base.infras.nodeman_control.binding import DeployPolicyBinding
 from api.cmdb.define import TopoTree
+from bkmonitor.utils.thread_backend import ThreadPool
 from constants.cmdb import TargetNodeType, TargetObjectType
 from core.drf_resource import api
 from core.errors.collecting import CollectConfigDeployError, CollectConfigRollbackError, DeleteCollectConfigError
@@ -45,6 +46,8 @@ logger = logging.getLogger(__name__)
 DEPLOY_POLICY_COLLECT_TYPES = {PluginType.PROCESS, PluginType.PUSHGATEWAY, PluginType.LOG, PluginType.SNMP_TRAP}
 BEAT_PLUGIN_NAME = "bkmonitorbeat"
 POLICY_NAME_PREFIX = "bkmonitor-collect-config"
+# 列表统计时并发查询的采集配置数：每个配置要单独 preview 并查询操作，无法像 V2 订阅那样按批合并
+STATISTICS_CONCURRENCY = 10
 
 
 def policy_binding(
@@ -342,14 +345,28 @@ class NodeManV3Installer(NodeManInstaller):
 
     @classmethod
     def statistics(cls, configs: list[CollectConfigMeta]) -> dict[int, CollectionStatistics]:
-        """与详情页同一口径统计；单个采集查询失败时不返回其结果。"""
-        result = {}
-        for config in configs:
+        """与详情页同一口径统计，按采集配置并发查询；单个采集查询失败时不返回其结果。"""
+
+        def fetch(config: CollectConfigMeta) -> tuple[CollectConfigMeta, list[TargetState] | None]:
             try:
-                states = target_states(config, sub_config_policies)
+                return config, target_states(config, sub_config_policies)
             except Exception as e:  # noqa: BLE001
                 logger.warning("collect config(%s) fetch deploy policy statistics failed: %s", config.pk, e)
-                continue
+                return config, None
+
+        if len(configs) <= 1:
+            fetched = [fetch(config) for config in configs]
+        else:
+            pool = ThreadPool(min(STATISTICS_CONCURRENCY, len(configs)))
+            try:
+                # 用 apply_async 让子线程继承请求上下文（租户、用户、语言）
+                fetched = [future.get() for future in [pool.apply_async(fetch, (config,)) for config in configs]]
+            finally:
+                pool.close()
+                pool.join()
+
+        result = {}
+        for config, states in fetched:
             if states is None:
                 continue
             counts = defaultdict(int)
@@ -524,9 +541,11 @@ class NodeManV3Installer(NodeManInstaller):
         if not self.binding.policy_id():
             return
         action = (action or "INSTALL").upper()
-        if scope or action != "INSTALL":
+        if scope:
+            raise CollectConfigDeployError({"msg": _("节点管理 V3 部署的采集不支持指定范围执行，只能整体重新执行")})
+        if action != "INSTALL":
             raise CollectConfigDeployError(
-                {"msg": _("节点管理 V3 部署的采集只支持不指定范围的重新执行（INSTALL），不支持 {}").format(action)}
+                {"msg": _("节点管理 V3 部署的采集只支持重新执行（INSTALL），不支持 {}").format(action)}
             )
         if self.collect_config.last_operation != OperationType.STOP:
             current_version = self.collect_config.deployment_config

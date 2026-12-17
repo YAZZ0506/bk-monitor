@@ -4,6 +4,7 @@
 重试与终止的语义。
 """
 
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -437,19 +438,19 @@ def test_uninstall_withdraws_again_and_deletes_records():
 
 
 @pytest.mark.parametrize(
-    "case,action,scope",
+    "case,action,scope,reason",
     [
-        ("指定范围不能扩大为全量", "INSTALL", {"node_type": "INSTANCE", "nodes": [{"bk_host_id": 1}]}),
-        ("没有单独的停止操作", "STOP", None),
-        ("没有单独的卸载操作", "uninstall", None),
+        ("指定范围不能扩大为全量", "INSTALL", {"node_type": "INSTANCE", "nodes": [{"bk_host_id": 1}]}, "指定范围"),
+        ("没有单独的停止操作", "STOP", None, "不支持 STOP"),
+        ("没有单独的卸载操作", "uninstall", None, "不支持 UNINSTALL"),
     ],
 )
-def test_run_rejects_unsupported_requests(case, action, scope):
-    """部署策略没有按范围执行或单独的启停卸载，明确报错，不静默扩大范围。"""
+def test_run_rejects_unsupported_requests(case, action, scope, reason):
+    """部署策略没有按范围执行或单独的启停卸载，明确报错并说明原因，不静默扩大范围。"""
     binding = mock.Mock()
     binding.policy_id.return_value = 66
     with mock.patch.object(node_man_v3, "policy_binding", return_value=binding):
-        with pytest.raises(CollectConfigDeployError):
+        with pytest.raises(CollectConfigDeployError, match=reason):
             NodeManV3Installer(collect_config(), policies=mock.Mock()).run(action, scope)
     binding.execute.assert_not_called()
     binding.deploy.assert_not_called()
@@ -607,6 +608,20 @@ def test_statistics_count_by_status_and_skip_failures():
     ):
         result = NodeManV3Installer.statistics([collect_config(), collect_config(pk=2)])
     assert result == {1: CollectionStatistics(total=9, failed=4, pending=2, running=1)}
+
+
+def test_statistics_query_configs_concurrently():
+    """列表统计按采集配置并发查询节点管理，结果仍按配置归属。"""
+    barrier = threading.Barrier(3, timeout=5)
+
+    def states_after_all_started(config, policies):
+        # 三个配置都进入查询后才返回：串行执行会在这里超时
+        barrier.wait()
+        return [mock.Mock(status=CollectStatus.FAILED)] * config.pk
+
+    with mock.patch.object(node_man_v3, "target_states", side_effect=states_after_all_started):
+        result = NodeManV3Installer.statistics([collect_config(pk=pk) for pk in (1, 2, 3)])
+    assert {pk: (item.total, item.failed) for pk, item in result.items()} == {1: (1, 1), 2: (2, 2), 3: (3, 3)}
 
 
 def test_instance_statuses_keep_v2_structure():
